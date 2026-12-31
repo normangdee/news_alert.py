@@ -12,6 +12,10 @@ from email.mime.text import MIMEText
 from google import genai
 from google.genai import errors as genai_errors
 
+CISA_KEV_URL = (
+    "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+)
+
 REGIME_SYMBOLS = [
     ("^TNX", "미국 10년물 국채금리", "%"),
     ("^TYX", "미국 30년물 국채금리", "%"),
@@ -79,13 +83,17 @@ PILLARS = [
 ]
 
 
+def fetch_json(url: str, timeout: int = 15):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
 def fetch_price(symbol: str):
     q = urllib.parse.quote(symbol)
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{q}?range=5d&interval=1d"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        data = fetch_json(url, timeout=10)
         meta = data["chart"]["result"][0]["meta"]
         price = meta.get("regularMarketPrice")
         closes = [
@@ -118,6 +126,40 @@ def fetch_headlines(query: str, limit: int = 3):
         return []
 
 
+def fetch_external_hooks(failed_feeds: list) -> dict:
+    """외부 실시간 텔레메트리 플러그인 훅 (기본: CISA KEV + 선택적 커스텀 JSON 피드)."""
+    hooks = {"cisa_kev_7d_count": 0, "cisa_kev_sample": [], "custom_hooks": []}
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
+    try:
+        data = fetch_json(CISA_KEV_URL, timeout=20)
+        vulns = data.get("vulnerabilities", [])
+        recent = [
+            {
+                "cve": v.get("cveID"),
+                "vendor": v.get("vendorProject"),
+                "date_added": v.get("dateAdded"),
+            }
+            for v in vulns
+            if (v.get("dateAdded") or "") >= cutoff
+        ]
+        recent.sort(key=lambda x: x.get("date_added") or "", reverse=True)
+        hooks["cisa_kev_7d_count"] = len(recent)
+        hooks["cisa_kev_sample"] = recent[:6]
+    except Exception as e:
+        failed_feeds.append("HOOK:CISA_KEV")
+        print(f"[외부 훅 실패] CISA KEV: {e}")
+
+    custom_url = (os.environ.get("EXTERNAL_HOOKS_JSON_URL") or "").strip()
+    if custom_url:
+        try:
+            custom_data = fetch_json(custom_url, timeout=15)
+            hooks["custom_hooks"] = custom_data if isinstance(custom_data, list) else [custom_data]
+        except Exception as e:
+            failed_feeds.append("HOOK:CUSTOM_JSON")
+            print(f"[외부 훅 실패] CUSTOM_JSON: {e}")
+    return hooks
+
+
 def load_json_safe(path: str, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -141,22 +183,34 @@ def append_monthly_history(kst_date: str, record: dict):
     history = [row for row in history if row.get("date") != kst_date]
     history.append({"date": kst_date, **record})
     save_json_safe(hist_path, history[-90:])
-    return history[-5:]
+
+
+def update_calibration(today: str, pillar: str, verdict: str):
+    cal_path = ".cache/calibration.json"
+    cal = load_json_safe(cal_path, {"evaluated": 0, "hits": 0.0, "logs": []})
+    if verdict == "적중확인":
+        cal["evaluated"] += 1
+        cal["hits"] += 1.0
+    elif verdict == "부분일치":
+        cal["evaluated"] += 1
+        cal["hits"] += 0.5
+    elif verdict == "이탈경계":
+        cal["evaluated"] += 1
+    cal["logs"] = (cal.get("logs", []) + [{"date": today, "pillar": pillar, "verdict": verdict}])[-90:]
+    save_json_safe(cal_path, cal)
+    rate = round((cal["hits"] / cal["evaluated"]) * 100, 1) if cal["evaluated"] else None
+    return cal["evaluated"], rate
 
 
 def parse_json_loose(raw_text: str) -> dict:
     text = (raw_text or "").strip()
     if not text:
         raise ValueError("빈 응답")
-
     text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s*```$", "", text)
-
-    start = text.find("{")
-    end = text.rfind("}")
+    start, end = text.find("{"), text.rfind("}")
     if start != -1 and end != -1 and end > start:
         text = text[start : end + 1]
-
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -165,142 +219,197 @@ def parse_json_loose(raw_text: str) -> dict:
         return json.loads(cleaned)
 
 
-def call_gemini_with_retry(client: genai.Client, prompt: str, temperature: float):
-    resp = None
+def call_gemini_json(client: genai.Client, prompt: str, schema: dict | None, temperature: float) -> dict:
     last_err = None
     for attempt in range(3):
         try:
+            config = {
+                "response_mime_type": "application/json",
+                "temperature": temperature,
+                "max_output_tokens": 8192,
+            }
+            if schema is not None:
+                config["response_schema"] = schema
             resp = client.models.generate_content(
                 model="gemini-3.5-flash-lite",
                 contents=prompt,
-                config={
-                    "response_mime_type": "application/json",
-                    "temperature": temperature,
-                    "max_output_tokens": 8192,
-                },
+                config=config,
             )
-            return resp
+            return parse_json_loose(resp.text)
         except genai_errors.ServerError as e:
             last_err = e
-            wait_sec = 5 * (attempt + 1)
-            print(f"[Gemini 503 재시도] ({attempt + 1}/3), {wait_sec}초 대기")
-            time.sleep(wait_sec)
+            time.sleep(5 * (attempt + 1))
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(2)
     raise last_err
 
 
-def generate_report_json(payload: dict) -> dict:
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY가 비어 있습니다.")
-
-    client = genai.Client(api_key=api_key)
-    schema_pillars = {
-        k: {
-            "surge_demand": "",
-            "next_bottleneck": "",
-            "horizon_1_3m": "",
-            "horizon_6_18m": "",
-            "horizon_18_24m_plus": "",
-            "signal_strength": "상|중|하",
-            "divergence_signal": "조기축적|동행|과열경계",
-            "invalidation_trigger": "",
-        }
-        for k in PILLAR_KEYS
-    }
-    schema_hint = {
-        "headline_thesis": "",
-        "most_urgent_theme": {
-            "pillar": "반드시 5개 키 중 하나",
-            "urgency_score_1_to_10": 0,
-            "why_now": "",
-            "structural_horizon_6_24m": "",
-            "immediate_action_focus": "",
-            "watch_out": "",
+def extract_divergences(client: genai.Client, payload: dict) -> dict:
+    """1단계: 전망 금지, 어제 가설·금리·프록시·외부 훅 사이의 괴리만 추출."""
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "divergence_score_0_to_10": {"type": "INTEGER"},
+            "price_vs_structural_gaps": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "hypothesis_conflicts": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "hook_anomalies": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "quiet_summary": {"type": "STRING"},
         },
-        "regime_assessment": {"stance": "", "winners": [], "headwinds": []},
-        "pillars": schema_pillars,
-        "top_intersections": [
-            {
-                "pair": "",
-                "conviction_1_to_10": 0,
-                "why_capital_moves": "",
-                "catalyst": "",
-                "kill_switch": "",
-            }
+        "required": [
+            "divergence_score_0_to_10",
+            "price_vs_structural_gaps",
+            "hypothesis_conflicts",
+            "hook_anomalies",
+            "quiet_summary",
         ],
-        "hypothesis_audit": {
-            "prior_thesis_status": "유지|수정|무효화경계|초기",
-            "triggered_kill_switches": [],
+    }
+    prompt = (
+        "당신은 미래 전망을 쓰지 않는 '괴리 추출기'입니다. "
+        "previous_snapshot, regime, pillars proxies, external_hooks를 대조해 "
+        "어제와 달라진 점, 주가 하락과 실물/훅 신호의 괴리, 무효화 충돌만 뽑으세요. "
+        "입력에 없는 수치는 지어내지 마세요.\n"
+        f"입력: {json.dumps(payload, ensure_ascii=False)}"
+    )
+    try:
+        out = call_gemini_json(client, prompt, schema, temperature=0.15)
+    except Exception as e:
+        print(f"[1단계 괴리 추출 폴백]: {e}")
+        out = {}
+
+    score = out.get("divergence_score_0_to_10", 5)
+    if not isinstance(score, int):
+        score = 5
+    return {
+        "divergence_score_0_to_10": max(0, min(10, score)),
+        "price_vs_structural_gaps": out.get("price_vs_structural_gaps") or [],
+        "hypothesis_conflicts": out.get("hypothesis_conflicts") or [],
+        "hook_anomalies": out.get("hook_anomalies") or [],
+        "quiet_summary": out.get("quiet_summary") or "주요 레짐·훅 괴리 점검 완료",
+    }
+
+
+def synthesize_report(client: genai.Client, payload: dict, divergences: dict) -> dict:
+    """2단계: 1단계 괴리 + 외부 훅을 근거로 5대 축·최우선 테마·6~24개월 전망 합성."""
+    pillar_prop = {
+        "type": "OBJECT",
+        "properties": {
+            "surge_demand": {"type": "STRING"},
+            "next_bottleneck": {"type": "STRING"},
+            "horizon_1_3m": {"type": "STRING"},
+            "horizon_6_18m": {"type": "STRING"},
+            "horizon_18_24m_plus": {"type": "STRING"},
+            "cycle_state": {
+                "type": "STRING",
+                "enum": ["조기축적", "동행", "과열경계", "조정·재평가", "병목전이"],
+            },
+            "signal_strength": {"type": "STRING", "enum": ["상", "중", "하"]},
+            "invalidation_trigger": {"type": "STRING"},
         },
-        "delta_vs_yesterday": {"new_signals": [], "fading_signals": []},
-        "contrarian_bear_case": "",
+        "required": [
+            "surge_demand",
+            "next_bottleneck",
+            "horizon_1_3m",
+            "horizon_6_18m",
+            "horizon_18_24m_plus",
+            "cycle_state",
+            "signal_strength",
+            "invalidation_trigger",
+        ],
+    }
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "headline_thesis": {"type": "STRING"},
+            "most_urgent_theme": {
+                "type": "OBJECT",
+                "properties": {
+                    "pillar": {"type": "STRING", "enum": PILLAR_KEYS},
+                    "urgency_score_1_to_10": {"type": "INTEGER"},
+                    "why_now": {"type": "STRING"},
+                    "structural_horizon_6_24m": {"type": "STRING"},
+                    "immediate_action_focus": {"type": "STRING"},
+                    "watch_out": {"type": "STRING"},
+                },
+                "required": [
+                    "pillar",
+                    "urgency_score_1_to_10",
+                    "why_now",
+                    "structural_horizon_6_24m",
+                    "immediate_action_focus",
+                    "watch_out",
+                ],
+            },
+            "regime_assessment": {
+                "type": "OBJECT",
+                "properties": {
+                    "stance": {"type": "STRING"},
+                    "winners": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "headwinds": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": ["stance", "winners", "headwinds"],
+            },
+            "pillars": {
+                "type": "OBJECT",
+                "properties": {k: pillar_prop for k in PILLAR_KEYS},
+                "required": PILLAR_KEYS,
+            },
+            "top_intersections": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "pair": {"type": "STRING"},
+                        "conviction_1_to_10": {"type": "INTEGER"},
+                        "why_capital_moves": {"type": "STRING"},
+                        "catalyst": {"type": "STRING"},
+                        "kill_switch": {"type": "STRING"},
+                    },
+                    "required": ["pair", "conviction_1_to_10", "why_capital_moves", "catalyst", "kill_switch"],
+                },
+            },
+            "hypothesis_audit": {
+                "type": "OBJECT",
+                "properties": {
+                    "prior_thesis_status": {
+                        "type": "STRING",
+                        "enum": ["적중확인", "부분일치", "미검증초기", "이탈경계"],
+                    },
+                    "evidence": {"type": "STRING"},
+                    "triggered_kill_switches": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": ["prior_thesis_status", "evidence", "triggered_kill_switches"],
+            },
+            "contrarian_bear_case": {"type": "STRING"},
+        },
+        "required": [
+            "headline_thesis",
+            "most_urgent_theme",
+            "regime_assessment",
+            "pillars",
+            "top_intersections",
+            "hypothesis_audit",
+            "contrarian_bear_case",
+        ],
     }
 
     prompt = (
-        "당신은 개별 종목 추천·워치리스트를 철저히 배제하고, 전 지구적 구조 변화, 실물 병목, "
-        "CapEx 사이클, 6개월~2년 중기 수요 폭발과 자본 회전을 포착하는 최상위 매크로 전략가입니다.\n"
-        "반드시 pillars 객체 안에 아래 5개 키를 모두 포함하세요(생략·통합·키 이름 변경 금지):\n"
-        + json.dumps(PILLAR_KEYS, ensure_ascii=False)
-        + "\n규칙:\n"
-        "1) 입력 데이터(regime, pillars의 proxies)에 없는 구체적 금리·가격·지수 수치는 지어내지 마세요.\n"
-        "2) 6~18개월 및 18~24개월+ 전망은 단기 뉴스 과잉 해석을 피하고, 선행 지표가 부족하면 '선행지표 보강 필요'를 명시하세요.\n"
-        "3) most_urgent_theme.pillar에는 5개 키 중 오늘 가장 시급하고 중대한 테마 1개를 선정하세요.\n"
-        "4) recent_history와 previous_snapshot을 대조해 가설 유지/수정/무효화 경계(hypothesis_audit)를 평가하세요.\n"
-        "5) 근거 중심의 한국어 JSON만 출력하세요.\n"
-        f"스키마: {json.dumps(schema_hint, ensure_ascii=False)}\n"
+        "당신은 개별 종목 추천·워치리스트를 철저히 배제하고, 5대 고정 축의 실물 병목, CapEx 사이클, "
+        "6~24개월 자본 회전을 포착하는 매크로 전략가입니다.\n"
+        "규칙:\n"
+        "1) 프록시 ETF 하락만으로 메가트렌드 종료를 선언하지 말고 cycle_state(조정·재평가/병목전이 등)로 분리하세요.\n"
+        "2) 1단계 divergences와 external_hooks에 근거가 약한 6~18개월·18~24개월+ 칸은 '선행지표 보강 필요'를 명시하세요.\n"
+        "3) 입력에 없는 구체적 금리·가격·CVE 수치를 지어내지 마세요.\n"
+        f"1단계 괴리: {json.dumps(divergences, ensure_ascii=False)}\n"
         f"입력 데이터: {json.dumps(payload, ensure_ascii=False)}"
     )
+    data = call_gemini_json(client, prompt, schema, temperature=0.25)
 
-    resp = call_gemini_with_retry(client, prompt, temperature=0.3)
-    try:
-        data = parse_json_loose(resp.text)
-    except Exception as parse_err:
-        print(f"[JSON 파싱 실패 → 재시도] {parse_err}")
-        retry_prompt = (
-            prompt
-            + "\n중요: 반드시 유효한 RFC 8259 JSON만 출력하고, 문자열 내부 큰따옴표는 이스케이프하세요."
-        )
-        retry_resp = call_gemini_with_retry(client, retry_prompt, temperature=0.1)
-        data = parse_json_loose(retry_resp.text)
-
-    pillars_obj = data.setdefault("pillars", {})
-    for key in PILLAR_KEYS:
-        item = pillars_obj.get(key)
-        if not isinstance(item, dict):
-            item = {}
-        pillars_obj[key] = {
-            "surge_demand": item.get("surge_demand") or "당일 추가 시그널 제한적",
-            "next_bottleneck": item.get("next_bottleneck") or "확인 필요",
-            "horizon_1_3m": item.get("horizon_1_3m") or "관망",
-            "horizon_6_18m": item.get("horizon_6_18m") or "선행지표 보강 필요",
-            "horizon_18_24m_plus": item.get("horizon_18_24m_plus") or "선행지표 보강 필요",
-            "signal_strength": item.get("signal_strength") or "중",
-            "divergence_signal": item.get("divergence_signal") or "동행",
-            "invalidation_trigger": item.get("invalidation_trigger") or "주요 지표 급변 시 재평가",
-        }
-
-    urgent = data.get("most_urgent_theme")
-    if not isinstance(urgent, dict):
-        urgent = {}
-    urgent_pillar = urgent.get("pillar")
-    if urgent_pillar not in PILLAR_KEYS:
-        urgent_pillar = PILLAR_KEYS[1]
-    data["most_urgent_theme"] = {
-        "pillar": urgent_pillar,
-        "urgency_score_1_to_10": urgent.get("urgency_score_1_to_10", 8),
-        "why_now": urgent.get("why_now") or "당일 병목·수요 신호 기준 최우선 관찰 대상",
-        "structural_horizon_6_24m": urgent.get("structural_horizon_6_24m") or "CapEx·인허가·수주 병목 추적",
-        "immediate_action_focus": urgent.get("immediate_action_focus") or "핵심 병목 수주·정책 발표 추적",
-        "watch_out": urgent.get("watch_out") or "금리·크레딧·정책 변수 급변 시 재점검",
-    }
-
-    audit = data.get("hypothesis_audit")
-    if not isinstance(audit, dict):
-        audit = {}
-    data["hypothesis_audit"] = {
-        "prior_thesis_status": audit.get("prior_thesis_status") or "초기",
-        "triggered_kill_switches": audit.get("triggered_kill_switches") or [],
-    }
+    urgent = data.get("most_urgent_theme") or {}
+    if urgent.get("pillar") not in PILLAR_KEYS:
+        urgent["pillar"] = PILLAR_KEYS[1]
+    data["most_urgent_theme"] = urgent
     return data
 
 
@@ -323,8 +432,13 @@ def send_mail(subject: str, html_body: str):
 
 
 def main():
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY가 비어 있습니다.")
+
     kst = timezone(timedelta(hours=9))
     today = datetime.now(kst).strftime("%Y-%m-%d")
+    threshold = int(os.environ.get("ALERT_DIVERGENCE_THRESHOLD", "4"))
 
     regime = []
     failed_feeds = []
@@ -358,6 +472,7 @@ def main():
             }
         )
 
+    external_hooks = fetch_external_hooks(failed_feeds)
     prev_snapshot = load_json_safe(".cache/prev_thesis.json", {})
     recent_history = load_json_safe(f".cache/history/{today[:7]}.json", [])
     if isinstance(recent_history, list):
@@ -365,27 +480,49 @@ def main():
     else:
         recent_history = []
 
-    report = generate_report_json(
-        {
-            "date": today,
-            "regime": regime,
-            "pillars": pillars_data,
-            "previous_snapshot": prev_snapshot,
-            "recent_history": recent_history,
-        }
-    )
+    payload = {
+        "date": today,
+        "regime": regime,
+        "pillars": pillars_data,
+        "external_hooks": external_hooks,
+        "previous_snapshot": prev_snapshot,
+        "recent_history": recent_history,
+    }
 
+    client = genai.Client(api_key=api_key)
+    divergences = extract_divergences(client, payload)
+    div_score = divergences["divergence_score_0_to_10"]
+
+    if div_score < threshold and prev_snapshot.get("most_urgent_theme"):
+        urgent = prev_snapshot["most_urgent_theme"]
+        subject = f"[레이더 경보-조용 {today}] 괴리 {div_score}/10 | 기존 최우선 유지: {urgent.get('pillar','')}"
+        html = (
+            f"<h3>오늘의 구조 괴리: {div_score}/10 (임계치 {threshold} 미만 → 축약 발송)</h3>"
+            f"<p>{divergences['quiet_summary']}</p>"
+            f"<p><b>유지 중인 최우선 테마:</b> {urgent.get('pillar','')}</p>"
+            f"<p><b>외부 훅 요약:</b> 최근 7일 CISA KEV {external_hooks['cisa_kev_7d_count']}건</p>"
+            f"<p style='color:#6b7280;font-size:12px;'>수집 누락({len(failed_feeds)}): {', '.join(list(dict.fromkeys(failed_feeds))[:8]) or '없음'}</p>"
+        )
+        send_mail(subject, html)
+        append_monthly_history(today, {"mode": "quiet", "divergence_score": div_score, "most_urgent_theme": urgent})
+        print(f"축약 발송 완료 (괴리 {div_score}/10)")
+        return
+
+    report = synthesize_report(client, payload, divergences)
     urgent = report["most_urgent_theme"]
+    audit = report["hypothesis_audit"]
+    eval_cnt, hit_rate = update_calibration(today, urgent["pillar"], audit["prior_thesis_status"])
+    cal_text = f"{hit_rate}% (n={eval_cnt})" if hit_rate is not None else "표본 축적 중"
+
     subject = (
-        f"[글로벌 자본·수요 레이더 {today}] 최우선: {urgent['pillar']} "
-        f"| {report.get('headline_thesis', '메가트렌드 브리프')[:45]}"
+        f"[글로벌 자본·수요 레이더 {today}] 괴리 {div_score}/10 · 최우선: {urgent['pillar']} "
+        f"| {report.get('headline_thesis', '')[:42]}"
     )
 
     regime_feed_html = "".join(
         f"<li>{r['name']}: <b>{r['price']}{r['unit']}</b> ({r['change_pct']:+}%)</li>"
         for r in regime
     )
-
     reg = report.get("regime_assessment", {})
     pillars_obj = report.get("pillars", {})
     inflection_html = []
@@ -395,8 +532,7 @@ def main():
         border = "#b91c1c" if key == urgent["pillar"] else "#2b6cb0"
         inflection_html.append(
             f"<div style='margin-bottom:14px;padding:10px;border-left:4px solid {border};'>"
-            f"<b>{key}{badge}</b> "
-            f"<span>[{item.get('divergence_signal','')} / 신호강도 {item.get('signal_strength','')}]</span><br>"
+            f"<b>{key}{badge}</b> [{item.get('cycle_state','')} / 강도 {item.get('signal_strength','')}]<br>"
             f"<b>급증 수요:</b> {item.get('surge_demand','')}<br>"
             f"<b>다음 병목:</b> {item.get('next_bottleneck','')}<br>"
             f"<b>1~3개월:</b> {item.get('horizon_1_3m','')}<br>"
@@ -406,53 +542,54 @@ def main():
             f"</div>"
         )
 
-    inter_html = []
-    for x in report.get("top_intersections", []):
-        inter_html.append(
-            f"<li><b>{x.get('pair','')}</b> (확신도 {x.get('conviction_1_to_10','')}/10): "
-            f"{x.get('why_capital_moves','')} "
-            f"<i>[촉매: {x.get('catalyst','')} / 킬스위치: {x.get('kill_switch','')}]</i></li>"
-        )
+    inter_html = "".join(
+        f"<li><b>{x.get('pair','')}</b> (확신도 {x.get('conviction_1_to_10','')}/10): "
+        f"{x.get('why_capital_moves','')} <i>[촉매: {x.get('catalyst','')} / 킬스위치: {x.get('kill_switch','')}]</i></li>"
+        for x in report.get("top_intersections", [])
+    )
+
+    div_html = (
+        f"<ul>"
+        f"<li>가격 vs 실물 괴리: {', '.join(divergences['price_vs_structural_gaps']) or '없음'}</li>"
+        f"<li>가설 충돌: {', '.join(divergences['hypothesis_conflicts']) or '없음'}</li>"
+        f"<li>외부 훅 이상치: {', '.join(divergences['hook_anomalies']) or '없음'}</li>"
+        f"</ul>"
+    )
 
     urgent_box = (
         f"<div style='margin:12px 0 18px;padding:14px;background:#fef2f2;border:1px solid #fca5a5;border-radius:6px;'>"
-        f"<div style='font-size:12px;font-weight:700;color:#991b1b;'>오늘 가장 시급하고 중대한 테마 결론</div>"
+        f"<div style='font-size:12px;font-weight:700;color:#991b1b;'>오늘 가장 시급하고 중대한 테마 결론 (괴리 {div_score}/10)</div>"
         f"<div style='font-size:18px;font-weight:700;margin:4px 0;'>{urgent['pillar']} "
-        f"(시급도 {urgent['urgency_score_1_to_10']}/10)</div>"
-        f"<p style='margin:6px 0;'><b>왜 지금인가:</b> {urgent['why_now']}</p>"
-        f"<p style='margin:6px 0;'><b>6~24개월 구조 전망:</b> {urgent['structural_horizon_6_24m']}</p>"
-        f"<p style='margin:6px 0;'><b>집중 관전 포인트:</b> {urgent['immediate_action_focus']}</p>"
-        f"<p style='margin:6px 0;'><b>경계 변수:</b> {urgent['watch_out']}</p>"
+        f"(시급도 {urgent.get('urgency_score_1_to_10', 8)}/10)</div>"
+        f"<p style='margin:6px 0;'><b>왜 지금인가:</b> {urgent.get('why_now','')}</p>"
+        f"<p style='margin:6px 0;'><b>6~24개월 구조 전망:</b> {urgent.get('structural_horizon_6_24m','')}</p>"
+        f"<p style='margin:6px 0;'><b>집중 관전 포인트:</b> {urgent.get('immediate_action_focus','')}</p>"
+        f"<p style='margin:6px 0;'><b>경계 변수:</b> {urgent.get('watch_out','')}</p>"
         f"</div>"
-    )
-
-    audit = report.get("hypothesis_audit", {})
-    delta = report.get("delta_vs_yesterday", {})
-    feed_note = (
-        f"<p style='color:#6b7280;font-size:12px;'>수집 누락({len(failed_feeds)}): "
-        f"{', '.join(list(dict.fromkeys(failed_feeds))[:8]) or '없음'}</p>"
     )
 
     html = (
         f"<h2>{report.get('headline_thesis','')}</h2>"
         f"{urgent_box}"
+        f"<h3>1단계 괴리 추출</h3>{div_html}"
         f"<p><b>수집된 레짐·크레딧 지표(참고):</b></p><ul>{regime_feed_html}</ul>"
-        f"<p><b>레짐 판단:</b> {reg.get('stance','')}<br>"
+        f"<p><b>레짐 판단:</b> {reg.get('stance','')} | "
         f"<b>순풍:</b> {', '.join(reg.get('winners', []))} | "
         f"<b>역풍:</b> {', '.join(reg.get('headwinds', []))}</p>"
-        f"<h3>핵심 교차점 (자본 유입 우선순위)</h3><ul>{''.join(inter_html)}</ul>"
+        f"<h3>핵심 교차점</h3><ul>{inter_html}</ul>"
         f"<h3>5대 축 수요 변곡 &amp; 병목 전이 (단기~2년)</h3>{''.join(inflection_html)}"
-        f"<hr><p><b>가설 점검:</b> {audit.get('prior_thesis_status','')} "
-        f"(발동 경계: {', '.join(audit.get('triggered_kill_switches', [])) or '없음'})<br>"
-        f"<b>전일 대비 신규 신호:</b> {', '.join(delta.get('new_signals', []))}<br>"
-        f"<b>약화 신호:</b> {', '.join(delta.get('fading_signals', []))}</p>"
+        f"<hr><p><b>가설 점검:</b> {audit.get('prior_thesis_status','')} — {audit.get('evidence','')} "
+        f"(누적 적중률: <b>{cal_text}</b>)</p>"
         f"<p><b>반증·리스크 시나리오:</b> {report.get('contrarian_bear_case','')}</p>"
-        f"{feed_note}"
+        f"<p style='color:#6b7280;font-size:12px;'>외부 훅: 7일 KEV {external_hooks['cisa_kev_7d_count']}건 | "
+        f"수집 누락({len(failed_feeds)}): {', '.join(list(dict.fromkeys(failed_feeds))[:8]) or '없음'}</p>"
     )
 
     send_mail(subject, html)
     snapshot_payload = {
         "date": today,
+        "mode": "full",
+        "divergence_score": div_score,
         "headline_thesis": report.get("headline_thesis", ""),
         "most_urgent_theme": urgent,
         "top_intersections": report.get("top_intersections", []),
