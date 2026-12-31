@@ -1,4 +1,5 @@
 import os
+import json
 import smtplib
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -8,15 +9,15 @@ from email.mime.text import MIMEText
 import urllib.request
 
 # =========================================================
-# 1. 감시할 종목 설정 (원하는 대로 추가/수정하세요)
+# 1. 감시할 종목 설정 (보유 종목 20개)
 # =========================================================
 WATCHLIST = [
-     # --- 한국 종목 (4개) ---
+    # --- 한국 종목 (4개) ---
     {"name": "삼성E&A", "lang": "ko"},
     {"name": "HMM", "lang": "ko"},
     {"name": "파수AI", "lang": "ko"},
     {"name": "지니언스", "lang": "ko"},
-    # --- 미국 바이오 / 헬스케어 / 리츠 (6개) ---
+    # --- 미국 바이오 / 헬스케어 / 리츠 (7개) ---
     {"name": "Vericel VCEL", "lang": "en"},
     {"name": "Welltower WELL", "lang": "en"},
     {"name": "IBB ETF Biotechnology", "lang": "en"},
@@ -56,10 +57,31 @@ GOOD_KEYWORDS_EN = [
     "approval", "partnership", "raise guidance", "outperform", "target raised"
 ]
 
+
 # =========================================================
-# 3. 구글 뉴스 RSS 수집 및 분류 함수
+# 3. 영문 -> 한글 자동 번역 함수 (무료 구글 번역 API)
 # =========================================================
-def fetch_google_news(query: str, lang: str = "ko", max_items: int = 8):
+def translate_en_to_ko(text: str) -> str:
+    try:
+        encoded = urllib.parse.quote(text)
+        url = (
+            f"https://translate.googleapis.com/translate_a/single"
+            f"?client=gtx&sl=en&tl=ko&dt=t&q={encoded}"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        translated = "".join(part[0] for part in data[0] if part[0])
+        return translated.strip()
+    except Exception as e:
+        print(f"[번역 실패] {text[:30]}... -> {e}")
+        return ""
+
+
+# =========================================================
+# 4. 구글 뉴스 RSS 수집 및 분류 함수
+# =========================================================
+def fetch_google_news(query: str, lang: str = "ko", max_items: int = 12):
     encoded = urllib.parse.quote(query)
     if lang == "ko":
         url = f"https://news.google.com/rss/search?q={encoded}+when:1d&hl=ko&gl=KR&ceid=KR:ko"
@@ -99,13 +121,33 @@ def classify_article(title: str, lang: str):
     return None, []
 
 
+def format_article_li(a: dict) -> str:
+    kws = ", ".join(a["keywords"])
+    if a.get("title_ko"):
+        # 영어 기사: 한글 번역을 진하게 위에 보여주고, 원문은 아래에 작게 표시
+        return (
+            f"<li style='margin-bottom:8px;'>"
+            f"<a href='{a['link']}' style='font-weight:bold; text-decoration:none; color:#1a0dab;'>{a['title_ko']}</a> "
+            f"<span style='color:#888; font-size:12px;'>[{kws}]</span><br>"
+            f"<span style='color:#666; font-size:12px;'>원문: {a['title']}</span>"
+            f"</li>"
+        )
+    else:
+        return (
+            f"<li style='margin-bottom:6px;'>"
+            f"<a href='{a['link']}' style='text-decoration:none; color:#1a0dab;'>{a['title']}</a> "
+            f"<span style='color:#888; font-size:12px;'>[{kws}]</span>"
+            f"</li>"
+        )
+
+
 def build_email_html(results):
     kst = timezone(timedelta(hours=9))
     now_str = datetime.now(kst).strftime("%Y-%m-%d %H:%M")
 
     html = [
         f"<h2>📢 보유 종목 호재·악재·공시 브리핑 ({now_str} KST)</h2>",
-        "<p style='color:#555;'>최근 24시간 내 감지된 주요 기사 및 리포트입니다.</p><hr>"
+        "<p style='color:#555;'>최근 24시간 내 감지된 주요 기사 및 리포트입니다. (해외 기사는 한글 자동 번역 포함)</p><hr>"
     ]
 
     for stock_name, bad_items, good_items in results:
@@ -113,14 +155,12 @@ def build_email_html(results):
         if bad_items:
             html.append("<h4 style='color:#d93025; margin-bottom:4px;'>🔴 악재 주의</h4><ul>")
             for a in bad_items:
-                kws = ", ".join(a["keywords"])
-                html.append(f"<li><a href='{a['link']}'>{a['title']}</a> <span style='color:#888;font-size:12px;'>[{kws}]</span></li>")
+                html.append(format_article_li(a))
             html.append("</ul>")
         if good_items:
             html.append("<h4 style='color:#188038; margin-bottom:4px;'>🟢 호재 / 리포트 / 공시</h4><ul>")
             for a in good_items:
-                kws = ", ".join(a["keywords"])
-                html.append(f"<li><a href='{a['link']}'>{a['title']}</a> <span style='color:#888;font-size:12px;'>[{kws}]</span></li>")
+                html.append(format_article_li(a))
             html.append("</ul>")
         html.append("<hr>")
 
@@ -128,8 +168,8 @@ def build_email_html(results):
 
 
 def send_naver_mail(subject: str, html_body: str):
-    naver_user = os.environ.get("NAVER_USER")        # 예: myid@naver.com
-    naver_password = os.environ.get("NAVER_PASS")    # 네이버 비밀번호(또는 앱 비밀번호)
+    naver_user = os.environ.get("NAVER_USER")
+    naver_password = os.environ.get("NAVER_PASS")
     to_email = os.environ.get("TO_EMAIL", naver_user)
 
     if not naver_user or not naver_password:
@@ -141,7 +181,6 @@ def send_naver_mail(subject: str, html_body: str):
     msg["To"] = to_email
     msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-    # 네이버 SMTP (SSL 465)
     with smtplib.SMTP_SSL("smtp.naver.com", 465) as server:
         server.login(naver_user, naver_password)
         server.sendmail(naver_user, [to_email], msg.as_string())
@@ -165,10 +204,15 @@ def main():
                 continue
             seen_titles.add(a["title"])
             label, kws = classify_article(a["title"], lang)
-            if label == "🔴 악재":
-                bad_items.append({**a, "keywords": kws})
-            elif label == "🟢 호재/리포트":
-                good_items.append({**a, "keywords": kws})
+            if label:
+                entry = {**a, "keywords": kws}
+                # 영어 기사일 경우 한글로 자동 번역 추가
+                if lang == "en":
+                    entry["title_ko"] = translate_en_to_ko(a["title"])
+                if label == "🔴 악재":
+                    bad_items.append(entry)
+                elif label == "🟢 호재/리포트":
+                    good_items.append(entry)
 
         if bad_items or good_items:
             results.append((name, bad_items, good_items))
