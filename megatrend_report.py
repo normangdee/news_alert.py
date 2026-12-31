@@ -11,9 +11,12 @@ from google import genai
 
 REGIME_SYMBOLS = [
     ("^TNX", "미국 10년물 국채금리", "%"),
+    ("^TYX", "미국 30년물 국채금리", "%"),
+    ("^IRX", "미국 13주 단기금리", "%"),
     ("DX-Y.NYB", "달러 인덱스 (DXY)", ""),
     ("CL=F", "WTI 원유 선물", "$"),
     ("GC=F", "국제 금 선물", "$"),
+    ("HYG", "하이일드 크레딧 프록시", "$"),
 ]
 
 PILLAR_KEYS = [
@@ -30,25 +33,25 @@ PILLARS = [
         ["SMH", "IGV"],
         [
             "AI datacenter capex power optical interconnect",
-            "semiconductor equipment lithography packaging shortage",
-            "enterprise agentic AI software ROI budget",
+            "semiconductor equipment lithography packaging backlog",
+            "enterprise agentic AI capex guidance ROI",
         ],
     ),
     (
         "환경 (Energy & Grid Bottlenecks)",
         ["XLE", "URA"],
         [
-            "grid transformer nuclear SMR utility capex",
+            "grid transformer nuclear SMR utility capex plan",
             "copper uranium critical minerals supply deficit",
-            "industrial electrification permitting policy",
+            "power interconnection queue permitting policy",
         ],
     ),
     (
         "지정학 (Resilience & Sovereignty)",
         ["ITA", "REMX"],
         [
-            "defense procurement munitions drones export controls",
-            "friend-shoring supply chain tariffs industrial policy",
+            "defense procurement multi-year backlog drones",
+            "export controls tariffs industrial policy reshoring",
             "sovereign cloud subsea cable cybersecurity",
         ],
     ),
@@ -57,8 +60,8 @@ PILLARS = [
         ["XLV", "BOTZ"],
         [
             "aging demographics labor shortage robotics adoption",
-            "biopharma GLP-1 cardiometabolic clinical demand",
-            "healthcare automation hospital cost pressure",
+            "biopharma GLP-1 cardiometabolic trial demand",
+            "healthcare automation hospital capex pressure",
         ],
     ),
     (
@@ -66,7 +69,7 @@ PILLARS = [
         ["XLY", "CPIT"],
         [
             "creator economy AI media monetization shifts",
-            "experiential travel sports IP pricing power",
+            "experiential travel sports IP rights pricing",
             "consumer bifurcation value vs premium",
         ],
     ),
@@ -97,7 +100,7 @@ def fetch_price(symbol: str):
 
 def fetch_headlines(query: str, limit: int = 3):
     q = urllib.parse.quote(query)
-    url = f"https://news.google.com/rss/search?q={q}+when:2d&hl=en-US&gl=US&ceid=US:en"
+    url = f"https://news.google.com/rss/search?q={q}+when:3d&hl=en-US&gl=US&ceid=US:en"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
@@ -112,18 +115,30 @@ def fetch_headlines(query: str, limit: int = 3):
         return []
 
 
-def load_previous_snapshot(path: str = ".cache/prev_thesis.json") -> dict:
+def load_json_safe(path: str, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception:
-        return {}
+        return default
 
 
-def save_snapshot(data: dict, path: str = ".cache/prev_thesis.json"):
+def save_json_safe(path: str, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def append_monthly_history(kst_date: str, record: dict):
+    ym = kst_date[:7]
+    hist_path = f".cache/history/{ym}.json"
+    history = load_json_safe(hist_path, [])
+    if not isinstance(history, list):
+        history = []
+    history = [row for row in history if row.get("date") != kst_date]
+    history.append({"date": kst_date, **record})
+    save_json_safe(hist_path, history[-90:])
+    return history[-5:]
 
 
 def generate_report_json(payload: dict) -> dict:
@@ -138,6 +153,8 @@ def generate_report_json(payload: dict) -> dict:
             "next_bottleneck": "",
             "horizon_1_3m": "",
             "horizon_6_18m": "",
+            "horizon_18_24m_plus": "",
+            "signal_strength": "상|중|하",
             "divergence_signal": "조기축적|동행|과열경계",
             "invalidation_trigger": "",
         }
@@ -149,6 +166,7 @@ def generate_report_json(payload: dict) -> dict:
             "pillar": "반드시 5개 키 중 하나",
             "urgency_score_1_to_10": 0,
             "why_now": "",
+            "structural_horizon_6_24m": "",
             "immediate_action_focus": "",
             "watch_out": "",
         },
@@ -163,22 +181,25 @@ def generate_report_json(payload: dict) -> dict:
                 "kill_switch": "",
             }
         ],
+        "hypothesis_audit": {
+            "prior_thesis_status": "유지|수정|무효화경계|초기",
+            "triggered_kill_switches": [],
+        },
         "delta_vs_yesterday": {"new_signals": [], "fading_signals": []},
         "contrarian_bear_case": "",
     }
 
     prompt = (
-        "당신은 전 지구적 구조 변화, 실물 병목, CapEx 사이클, 수요 급증 변곡점을 분석하는 "
-        "최상위 매크로·테마 전략가입니다.\n"
+        "당신은 개별 종목 추천·워치리스트를 철저히 배제하고, 전 지구적 구조 변화, 실물 병목, "
+        "CapEx 사이클, 6개월~2년 중기 수요 폭발과 자본 회전을 포착하는 최상위 매크로 전략가입니다.\n"
         "반드시 pillars 객체 안에 아래 5개 키를 모두 포함하세요(생략·통합·키 이름 변경 금지):\n"
         + json.dumps(PILLAR_KEYS, ensure_ascii=False)
         + "\n규칙:\n"
         "1) 입력 데이터(regime, pillars의 proxies)에 없는 구체적 금리·가격·지수 수치는 지어내지 마세요.\n"
-        "2) most_urgent_theme.pillar에는 5개 키 중 지금 당장 가장 시급하고 중대한 테마 1개를 선정하고, "
-        "왜 지금 최우선인지(why_now)와 당장 주목할 병목/촉매(immediate_action_focus)를 단정적 매수 지시 없이 명확히 적으세요.\n"
-        "3) 각 축마다 surge_demand, next_bottleneck, horizon_1_3m, horizon_6_18m, "
-        "divergence_signal, invalidation_trigger를 모두 채우세요.\n"
-        "4) 근거 중심의 한국어 JSON만 출력하세요.\n"
+        "2) 6~18개월 및 18~24개월+ 전망은 단기 뉴스 과잉 해석을 피하고, 선행 지표가 부족하면 '선행지표 보강 필요'를 명시하세요.\n"
+        "3) most_urgent_theme.pillar에는 5개 키 중 오늘 가장 시급하고 중대한 테마 1개를 선정하세요.\n"
+        "4) recent_history와 previous_snapshot을 대조해 가설 유지/수정/무효화 경계(hypothesis_audit)를 평가하세요.\n"
+        "5) 근거 중심의 한국어 JSON만 출력하세요.\n"
         f"스키마: {json.dumps(schema_hint, ensure_ascii=False)}\n"
         f"입력 데이터: {json.dumps(payload, ensure_ascii=False)}"
     )
@@ -189,7 +210,7 @@ def generate_report_json(payload: dict) -> dict:
         config={
             "response_mime_type": "application/json",
             "temperature": 0.3,
-            "max_output_tokens": 6144,
+            "max_output_tokens": 8192,
         },
     )
     data = json.loads(resp.text)
@@ -203,7 +224,9 @@ def generate_report_json(payload: dict) -> dict:
             "surge_demand": item.get("surge_demand") or "당일 추가 시그널 제한적",
             "next_bottleneck": item.get("next_bottleneck") or "확인 필요",
             "horizon_1_3m": item.get("horizon_1_3m") or "관망",
-            "horizon_6_18m": item.get("horizon_6_18m") or "추가 데이터 대기",
+            "horizon_6_18m": item.get("horizon_6_18m") or "선행지표 보강 필요",
+            "horizon_18_24m_plus": item.get("horizon_18_24m_plus") or "선행지표 보강 필요",
+            "signal_strength": item.get("signal_strength") or "중",
             "divergence_signal": item.get("divergence_signal") or "동행",
             "invalidation_trigger": item.get("invalidation_trigger") or "주요 지표 급변 시 재평가",
         }
@@ -218,8 +241,17 @@ def generate_report_json(payload: dict) -> dict:
         "pillar": urgent_pillar,
         "urgency_score_1_to_10": urgent.get("urgency_score_1_to_10", 8),
         "why_now": urgent.get("why_now") or "당일 병목·수요 신호 기준 최우선 관찰 대상",
+        "structural_horizon_6_24m": urgent.get("structural_horizon_6_24m") or "CapEx·인허가·수주 병목 추적",
         "immediate_action_focus": urgent.get("immediate_action_focus") or "핵심 병목 수주·정책 발표 추적",
-        "watch_out": urgent.get("watch_out") or "금리·정책 변수 급변 시 재점검",
+        "watch_out": urgent.get("watch_out") or "금리·크레딧·정책 변수 급변 시 재점검",
+    }
+
+    audit = data.get("hypothesis_audit")
+    if not isinstance(audit, dict):
+        audit = {}
+    data["hypothesis_audit"] = {
+        "prior_thesis_status": audit.get("prior_thesis_status") or "초기",
+        "triggered_kill_switches": audit.get("triggered_kill_switches") or [],
     }
     return data
 
@@ -243,11 +275,17 @@ def send_mail(subject: str, html_body: str):
 
 
 def main():
+    kst = timezone(timedelta(hours=9))
+    today = datetime.now(kst).strftime("%Y-%m-%d")
+
     regime = []
+    failed_feeds = []
     for sym, name, unit in REGIME_SYMBOLS:
         p, chg = fetch_price(sym)
         if p is not None:
             regime.append({"name": name, "unit": unit, "price": p, "change_pct": chg})
+        else:
+            failed_feeds.append(sym)
 
     pillars_data = []
     for pillar, proxies, queries in PILLARS:
@@ -256,9 +294,14 @@ def main():
             p, chg = fetch_price(s)
             if p is not None:
                 proxy_rows.append({"symbol": s, "price": p, "change_pct": chg})
+            else:
+                failed_feeds.append(s)
         headlines = []
         for q in queries:
-            headlines.extend(fetch_headlines(q, limit=2))
+            hs = fetch_headlines(q, limit=2)
+            if not hs:
+                failed_feeds.append(f"RSS:{q[:24]}")
+            headlines.extend(hs)
         pillars_data.append(
             {
                 "pillar": pillar,
@@ -267,17 +310,23 @@ def main():
             }
         )
 
-    prev_snapshot = load_previous_snapshot()
+    prev_snapshot = load_json_safe(".cache/prev_thesis.json", {})
+    recent_history = load_json_safe(f".cache/history/{today[:7]}.json", [])
+    if isinstance(recent_history, list):
+        recent_history = recent_history[-5:]
+    else:
+        recent_history = []
+
     report = generate_report_json(
         {
+            "date": today,
             "regime": regime,
             "pillars": pillars_data,
             "previous_snapshot": prev_snapshot,
+            "recent_history": recent_history,
         }
     )
 
-    kst = timezone(timedelta(hours=9))
-    today = datetime.now(kst).strftime("%Y-%m-%d")
     urgent = report["most_urgent_theme"]
     subject = (
         f"[글로벌 자본·수요 레이더 {today}] 최우선: {urgent['pillar']} "
@@ -299,10 +348,12 @@ def main():
         inflection_html.append(
             f"<div style='margin-bottom:14px;padding:10px;border-left:4px solid {border};'>"
             f"<b>{key}{badge}</b> "
-            f"<span>[{item.get('divergence_signal','')}]</span><br>"
+            f"<span>[{item.get('divergence_signal','')} / 신호강도 {item.get('signal_strength','')}]</span><br>"
             f"<b>급증 수요:</b> {item.get('surge_demand','')}<br>"
             f"<b>다음 병목:</b> {item.get('next_bottleneck','')}<br>"
-            f"<b>1~3개월:</b> {item.get('horizon_1_3m','')} | <b>6~18개월:</b> {item.get('horizon_6_18m','')}<br>"
+            f"<b>1~3개월:</b> {item.get('horizon_1_3m','')}<br>"
+            f"<b>6~18개월:</b> {item.get('horizon_6_18m','')}<br>"
+            f"<b>18~24개월+:</b> {item.get('horizon_18_24m_plus','')}<br>"
             f"<b>무효화 조건:</b> {item.get('invalidation_trigger','')}"
             f"</div>"
         )
@@ -321,36 +372,46 @@ def main():
         f"<div style='font-size:18px;font-weight:700;margin:4px 0;'>{urgent['pillar']} "
         f"(시급도 {urgent['urgency_score_1_to_10']}/10)</div>"
         f"<p style='margin:6px 0;'><b>왜 지금인가:</b> {urgent['why_now']}</p>"
+        f"<p style='margin:6px 0;'><b>6~24개월 구조 전망:</b> {urgent['structural_horizon_6_24m']}</p>"
         f"<p style='margin:6px 0;'><b>집중 관전 포인트:</b> {urgent['immediate_action_focus']}</p>"
         f"<p style='margin:6px 0;'><b>경계 변수:</b> {urgent['watch_out']}</p>"
         f"</div>"
     )
 
+    audit = report.get("hypothesis_audit", {})
     delta = report.get("delta_vs_yesterday", {})
+    feed_note = (
+        f"<p style='color:#6b7280;font-size:12px;'>수집 누락({len(failed_feeds)}): "
+        f"{', '.join(list(dict.fromkeys(failed_feeds))[:8]) or '없음'}</p>"
+    )
+
     html = (
         f"<h2>{report.get('headline_thesis','')}</h2>"
         f"{urgent_box}"
-        f"<p><b>수집된 레짐 지표(참고):</b></p><ul>{regime_feed_html}</ul>"
+        f"<p><b>수집된 레짐·크레딧 지표(참고):</b></p><ul>{regime_feed_html}</ul>"
         f"<p><b>레짐 판단:</b> {reg.get('stance','')}<br>"
         f"<b>순풍:</b> {', '.join(reg.get('winners', []))} | "
         f"<b>역풍:</b> {', '.join(reg.get('headwinds', []))}</p>"
         f"<h3>핵심 교차점 (자본 유입 우선순위)</h3><ul>{''.join(inter_html)}</ul>"
-        f"<h3>5대 축 수요 변곡 &amp; 병목 전이</h3>{''.join(inflection_html)}"
-        f"<hr><p><b>전일 대비 신규 신호:</b> {', '.join(delta.get('new_signals', []))}<br>"
+        f"<h3>5대 축 수요 변곡 &amp; 병목 전이 (단기~2년)</h3>{''.join(inflection_html)}"
+        f"<hr><p><b>가설 점검:</b> {audit.get('prior_thesis_status','')} "
+        f"(발동 경계: {', '.join(audit.get('triggered_kill_switches', [])) or '없음'})<br>"
+        f"<b>전일 대비 신규 신호:</b> {', '.join(delta.get('new_signals', []))}<br>"
         f"<b>약화 신호:</b> {', '.join(delta.get('fading_signals', []))}</p>"
         f"<p><b>반증·리스크 시나리오:</b> {report.get('contrarian_bear_case','')}</p>"
+        f"{feed_note}"
     )
 
     send_mail(subject, html)
-    save_snapshot(
-        {
-            "date": today,
-            "headline_thesis": report.get("headline_thesis", ""),
-            "most_urgent_theme": urgent,
-            "pillars": pillars_obj,
-            "top_intersections": report.get("top_intersections", []),
-        }
-    )
+    snapshot_payload = {
+        "date": today,
+        "headline_thesis": report.get("headline_thesis", ""),
+        "most_urgent_theme": urgent,
+        "top_intersections": report.get("top_intersections", []),
+        "hypothesis_audit": audit,
+    }
+    save_json_safe(".cache/prev_thesis.json", snapshot_payload)
+    append_monthly_history(today, snapshot_payload)
     print("발송 완료")
 
 
