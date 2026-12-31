@@ -85,6 +85,19 @@ MEGA_TRENDS = [
     },
 ]
 
+NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def clear_proxy_env():
+    for key in [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "ftp_proxy",
+    ]:
+        val = os.environ.get(key)
+        if val:
+            print(f"[프록시 환경변수 초기화] {key}={repr(val[:25])}")
+        os.environ.pop(key, None)
+
 
 def clean_api_key() -> str:
     raw = os.environ.get("GEMINI_API_KEY", "")
@@ -104,7 +117,7 @@ def fetch_live_price(symbol: str):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?range=5d&interval=1d"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with NO_PROXY_OPENER.open(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         result = data["chart"]["result"][0]
         meta = result["meta"]
@@ -124,7 +137,7 @@ def fetch_news(query: str, max_items: int = 4):
     url = f"https://news.google.com/rss/search?q={encoded}+when:1d&hl=en-US&gl=US&ceid=US:en"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with NO_PROXY_OPENER.open(req, timeout=15) as resp:
             root = ET.fromstring(resp.read())
     except Exception as e:
         print(f"[뉴스 수집 실패] {query}: {e}")
@@ -196,6 +209,7 @@ def generate_deep_report(macro_data, sections_raw):
 """
 
     url = "[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent)"
+    print(f"[Gemini 요청] url={url} key_prefix={api_key[:6]}...")
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -214,7 +228,7 @@ def generate_deep_report(macro_data, sections_raw):
         method="POST",
     )
 
-    with urllib.request.urlopen(req, timeout=90) as resp:
+    with NO_PROXY_OPENER.open(req, timeout=90) as resp:
         result = json.loads(resp.read().decode("utf-8"))
     text = result["candidates"][0]["content"]["parts"][0]["text"]
     return extract_json(text)
@@ -322,6 +336,8 @@ def send_naver_mail(subject: str, html_body: str):
 
 
 def main():
+    clear_proxy_env()
+
     macro_data = []
     for m in MACRO_INDICATORS:
         price, change_pct = fetch_live_price(m["symbol"])
