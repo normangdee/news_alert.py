@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import smtplib
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -59,23 +60,43 @@ GOOD_KEYWORDS_EN = [
 
 
 # =========================================================
-# 3. 영문 -> 한글 자동 번역 함수 (무료 구글 번역 API)
+# 3. 영문 -> 한글 자동 번역 함수 (속도 제한 방지 + 이중 번역기)
 # =========================================================
 def translate_en_to_ko(text: str) -> str:
+    encoded = urllib.parse.quote(text)
+
+    # 1차: 구글 무료 번역 (최대 2회 시도)
+    for attempt in range(2):
+        try:
+            url = (
+                f"https://translate.googleapis.com/translate_a/single"
+                f"?client=gtx&sl=en&tl=ko&dt=t&q={encoded}"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            translated = "".join(part[0] for part in data[0] if part[0]).strip()
+            if translated:
+                time.sleep(1.0)  # 연속 요청 차단 방지 (1초 대기)
+                return translated
+        except Exception as e:
+            print(f"[구글 번역 재시도 {attempt+1}] {text[:25]}... -> {e}")
+            time.sleep(2.0)
+
+    # 2차: MyMemory 무료 번역 (구글 실패 시 자동 백업)
     try:
-        encoded = urllib.parse.quote(text)
-        url = (
-            f"https://translate.googleapis.com/translate_a/single"
-            f"?client=gtx&sl=en&tl=ko&dt=t&q={encoded}"
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        backup_url = f"https://api.mymemory.translated.net/get?q={encoded}&langpair=en|ko"
+        req = urllib.request.Request(backup_url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        translated = "".join(part[0] for part in data[0] if part[0])
-        return translated.strip()
+        translated = data.get("responseData", {}).get("translatedText", "").strip()
+        if translated:
+            time.sleep(1.0)
+            return translated
     except Exception as e:
-        print(f"[번역 실패] {text[:30]}... -> {e}")
-        return ""
+        print(f"[백업 번역 실패] {text[:25]}... -> {e}")
+
+    return ""
 
 
 # =========================================================
@@ -124,7 +145,6 @@ def classify_article(title: str, lang: str):
 def format_article_li(a: dict) -> str:
     kws = ", ".join(a["keywords"])
     if a.get("title_ko"):
-        # 영어 기사: 한글 번역을 진하게 위에 보여주고, 원문은 아래에 작게 표시
         return (
             f"<li style='margin-bottom:8px;'>"
             f"<a href='{a['link']}' style='font-weight:bold; text-decoration:none; color:#1a0dab;'>{a['title_ko']}</a> "
@@ -206,7 +226,6 @@ def main():
             label, kws = classify_article(a["title"], lang)
             if label:
                 entry = {**a, "keywords": kws}
-                # 영어 기사일 경우 한글로 자동 번역 추가
                 if lang == "en":
                     entry["title_ko"] = translate_en_to_ko(a["title"])
                 if label == "🔴 악재":
