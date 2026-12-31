@@ -11,10 +11,29 @@ import urllib.request
 # 1. 감시할 종목 설정 (원하는 대로 추가/수정하세요)
 # =========================================================
 WATCHLIST = [
-    {"name": "SK하이닉스", "lang": "ko"},
-    {"name": "한화에어로스페이스", "lang": "ko"},
-    {"name": "NVIDIA", "lang": "en"},
-    {"name": "TSLA", "lang": "en"},
+     # --- 한국 종목 (4개) ---
+    {"name": "삼성E&A", "lang": "ko"},
+    {"name": "HMM", "lang": "ko"},
+    {"name": "파수AI", "lang": "ko"},
+    {"name": "지니언스", "lang": "ko"},
+    # --- 미국 바이오 / 헬스케어 / 리츠 (6개) ---
+    {"name": "Vericel VCEL", "lang": "en"},
+    {"name": "Welltower WELL", "lang": "en"},
+    {"name": "IBB ETF Biotechnology", "lang": "en"},
+    {"name": "Regeneron REGN", "lang": "en"},
+    {"name": "Sanofi SNY", "lang": "en"},
+    {"name": "BeOne Medicines ONC", "lang": "en"},
+    {"name": "Agilent Technologies", "lang": "en"},
+    # --- 미국 사이버보안 / 네트워크 (9개) ---
+    {"name": "BUG ETF Cybersecurity", "lang": "en"},
+    {"name": "Palo Alto Networks PANW", "lang": "en"},
+    {"name": "A10 Networks ATEN", "lang": "en"},
+    {"name": "BlackBerry BB stock", "lang": "en"},
+    {"name": "F5 Networks FFIV", "lang": "en"},
+    {"name": "Fortinet FTNT", "lang": "en"},
+    {"name": "Arista Networks ANET", "lang": "en"},
+    {"name": "Okta OKTA", "lang": "en"},
+    {"name": "Rubrik RBRK", "lang": "en"},
 ]
 
 # 2. 악재 / 호재 / 공시·리포트 키워드 사전
