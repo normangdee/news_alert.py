@@ -1,0 +1,26 @@
+name: Stock News & Disclosure Alert
+
+on:
+  schedule:
+    # UTC 기준: 매일 23:00 (한국시간 아침 08:00), 09:00 (한국시간 저녁 18:00) 자동 실행
+    - cron: "0 23,9 * * *"
+  workflow_dispatch: # GitHub에서 수동으로 즉시 테스트 실행 가능
+
+jobs:
+  send-alert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run news alert script
+        env:
+          NAVER_USER: ${{ secrets.NAVER_USER }}
+          NAVER_PASS: ${{ secrets.NAVER_PASS }}
+          TO_EMAIL: ${{ secrets.TO_EMAIL }}
+        run: python news_alert.py
