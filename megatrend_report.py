@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import smtplib
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -8,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from google import genai
+from google.genai import errors as genai_errors
 
 REGIME_SYMBOLS = [
     ("^TNX", "미국 10년물 국채금리", "%"),
@@ -66,7 +69,7 @@ PILLARS = [
     ),
     (
         "문화 (Attention & Real Experiences)",
-        ["XLY", "CPIT"],
+        ["XLY", "LYV"],
         [
             "creator economy AI media monetization shifts",
             "experiential travel sports IP rights pricing",
@@ -141,6 +144,50 @@ def append_monthly_history(kst_date: str, record: dict):
     return history[-5:]
 
 
+def parse_json_loose(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("빈 응답")
+
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        text = text[start : end + 1]
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        cleaned = re.sub(r",\s*([}\]])", r"\1", text)
+        cleaned = cleaned.replace("“", '"').replace("”", '"').replace("’", "'")
+        return json.loads(cleaned)
+
+
+def call_gemini_with_retry(client: genai.Client, prompt: str, temperature: float):
+    resp = None
+    last_err = None
+    for attempt in range(3):
+        try:
+            resp = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "temperature": temperature,
+                    "max_output_tokens": 8192,
+                },
+            )
+            return resp
+        except genai_errors.ServerError as e:
+            last_err = e
+            wait_sec = 5 * (attempt + 1)
+            print(f"[Gemini 503 재시도] ({attempt + 1}/3), {wait_sec}초 대기")
+            time.sleep(wait_sec)
+    raise last_err
+
+
 def generate_report_json(payload: dict) -> dict:
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key:
@@ -204,16 +251,17 @@ def generate_report_json(payload: dict) -> dict:
         f"입력 데이터: {json.dumps(payload, ensure_ascii=False)}"
     )
 
-    resp = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "temperature": 0.3,
-            "max_output_tokens": 8192,
-        },
-    )
-    data = json.loads(resp.text)
+    resp = call_gemini_with_retry(client, prompt, temperature=0.3)
+    try:
+        data = parse_json_loose(resp.text)
+    except Exception as parse_err:
+        print(f"[JSON 파싱 실패 → 재시도] {parse_err}")
+        retry_prompt = (
+            prompt
+            + "\n중요: 반드시 유효한 RFC 8259 JSON만 출력하고, 문자열 내부 큰따옴표는 이스케이프하세요."
+        )
+        retry_resp = call_gemini_with_retry(client, retry_prompt, temperature=0.1)
+        data = parse_json_loose(retry_resp.text)
 
     pillars_obj = data.setdefault("pillars", {})
     for key in PILLAR_KEYS:
