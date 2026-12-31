@@ -93,9 +93,6 @@ def clear_proxy_env():
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "ftp_proxy",
     ]:
-        val = os.environ.get(key)
-        if val:
-            print(f"[프록시 환경변수 초기화] {key}={repr(val[:25])}")
         os.environ.pop(key, None)
 
 
@@ -208,7 +205,10 @@ def generate_deep_report(macro_data, sections_raw):
 - 개별 종목 매수/매도 단정 추천은 피하고 한국어로 작성하세요.
 """
 
-    url = "[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent)"
+    url = (
+        "[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)"
+        "gemini-2.5-flash:generateContent"
+    )
     print(f"[Gemini 요청] url={url} key_prefix={api_key[:6]}...")
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
