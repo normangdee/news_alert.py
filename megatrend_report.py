@@ -9,19 +9,60 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from google import genai
 
-MACRO_SYMBOLS = [
+REGIME_SYMBOLS = [
     ("^TNX", "미국 10년물 국채금리", "%"),
     ("DX-Y.NYB", "달러 인덱스 (DXY)", ""),
     ("CL=F", "WTI 원유 선물", "$"),
     ("GC=F", "국제 금 선물", "$"),
 ]
 
-MEGA_TRENDS = [
-    ("1. 기술의 변화", ["SMH", "BUG"], ["AI infrastructure capex", "cybersecurity enterprise"]),
-    ("2. 문화의 변화", ["XLY", "IBB"], ["consumer wellness spending", "GLP-1 biotech"]),
-    ("3. 환경의 변화", ["XLE", "GRID"], ["power grid nuclear SMR", "energy transition"]),
-    ("4. 인구 구조의 변화", ["XLV", "ROBO"], ["aging population healthcare", "robotics automation"]),
-    ("5. 지정학적 변화", ["ITA", "PAVE"], ["supply chain reshoring", "defense spending"]),
+# 대표 지수/프록시는 '참고용 온도계'로만 쓰고, 핵심은 병목·수요·정책 쿼리
+PILLARS = [
+    (
+        "기술 (Compute & Autonomy)",
+        ["SMH", "IGV"],
+        [
+            "AI datacenter capex power optical interconnect",
+            "semiconductor equipment lithography packaging shortage",
+            "enterprise agentic AI software ROI budget",
+        ],
+    ),
+    (
+        "환경 (Energy & Grid Bottlenecks)",
+        ["XLE", "URA"],
+        [
+            "grid transformer nuclear SMR utility capex",
+            "copper uranium critical minerals supply deficit",
+            "industrial electrification permitting policy",
+        ],
+    ),
+    (
+        "지정학 (Resilience & Sovereignty)",
+        ["ITA", "REMX"],
+        [
+            "defense procurement munitions drones export controls",
+            "friend-shoring supply chain tariffs industrial policy",
+            "sovereign cloud subsea cable cybersecurity",
+        ],
+    ),
+    (
+        "인구 (Longevity & Labor Substitution)",
+        ["XLV", "BOTZ"],
+        [
+            "aging demographics labor shortage robotics adoption",
+            "biopharma GLP-1 cardiometabolic clinical demand",
+            "healthcare automation hospital cost pressure",
+        ],
+    ),
+    (
+        "문화 (Attention & Real Experiences)",
+        ["XLY", "CPIT"],
+        [
+            "creator economy AI media monetization shifts",
+            "experiential travel sports IP pricing power",
+            "consumer bifurcation value vs premium",
+        ],
+    ),
 ]
 
 
@@ -34,7 +75,11 @@ def fetch_price(symbol: str):
             data = json.loads(r.read().decode("utf-8"))
         meta = data["chart"]["result"][0]["meta"]
         price = meta.get("regularMarketPrice")
-        closes = [c for c in data["chart"]["result"][0]["indicators"]["quote"][0].get("close", []) if c is not None]
+        closes = [
+            c
+            for c in data["chart"]["result"][0]["indicators"]["quote"][0].get("close", [])
+            if c is not None
+        ]
         prev = closes[-2] if len(closes) >= 2 else meta.get("chartPreviousClose")
         if price is not None and prev:
             return round(price, 2), round(((price - prev) / prev) * 100, 2)
@@ -45,15 +90,33 @@ def fetch_price(symbol: str):
 
 def fetch_headlines(query: str, limit: int = 3):
     q = urllib.parse.quote(query)
-    url = f"https://news.google.com/rss/search?q={q}+when:1d&hl=en-US&gl=US&ceid=US:en"
+    url = f"https://news.google.com/rss/search?q={q}+when:2d&hl=en-US&gl=US&ceid=US:en"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             root = ET.fromstring(r.read())
-        return [(el.text or "").strip() for el in root.findall("./channel/item/title")[:limit] if el.text]
+        return [
+            (el.text or "").strip()
+            for el in root.findall("./channel/item/title")[:limit]
+            if el.text
+        ]
     except Exception as e:
         print(f"[뉴스 실패] {query}: {e}")
         return []
+
+
+def load_previous_snapshot(path: str = ".cache/prev_thesis.json") -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_snapshot(data: dict, path: str = ".cache/prev_thesis.json"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
 def generate_report_json(payload: dict) -> dict:
@@ -62,15 +125,47 @@ def generate_report_json(payload: dict) -> dict:
         raise ValueError("GEMINI_API_KEY가 비어 있습니다.")
 
     client = genai.Client(api_key=api_key)
+    schema_hint = {
+        "headline_thesis": "",
+        "regime_assessment": {"stance": "", "winners": [], "headwinds": []},
+        "demand_inflections": [
+            {
+                "pillar": "",
+                "surge_demand": "",
+                "next_bottleneck": "",
+                "horizon_1_3m": "",
+                "horizon_6_18m": "",
+                "divergence_signal": "조기축적|동행|과열경계",
+                "invalidation_trigger": "",
+            }
+        ],
+        "top_intersections": [
+            {
+                "pair": "",
+                "conviction_1_to_10": 0,
+                "why_capital_moves": "",
+                "catalyst": "",
+                "kill_switch": "",
+            }
+        ],
+        "delta_vs_yesterday": {"new_signals": [], "fading_signals": []},
+        "contrarian_bear_case": "",
+    }
+
     prompt = (
-        "글로벌 탑다운 전략가로서 아래 매크로/ETF/뉴스 데이터를 바탕으로 한국어 JSON 보고서를 작성하세요.\n"
-        '스키마: {"title":"","executive_summary":"","trends":[{"category":"","core_diagnosis":"","capital_flow":"","value_chain":"","risk_check":""}],"intersections":"","overall_risks":""}\n'
-        + json.dumps(payload, ensure_ascii=False)
+        "당신은 개별 종목 추천을 배제하고 전 지구적 구조 변화, 실물 병목, 자본지출(CapEx) 사이클, "
+        "수요 급증 변곡점을 포착하는 최상위 매크로·테마 전략가입니다.\n"
+        "제공된 레짐 지표, 프록시 온도계, 헤드라인, 전일 스냅샷을 바탕으로 과장된 수사 없이 "
+        "근거 중심의 한국어 JSON 보고서를 작성하세요. "
+        "단정적 매수/매도 지시는 피하고, 병목 전이·교차점·괴리·무효화 조건을 명확히 적으세요.\n"
+        f"스키마: {json.dumps(schema_hint, ensure_ascii=False)}\n"
+        f"입력 데이터: {json.dumps(payload, ensure_ascii=False)}"
     )
+
     resp = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=prompt,
-        config={"response_mime_type": "application/json", "temperature": 0.4},
+        config={"response_mime_type": "application/json", "temperature": 0.35},
     )
     return json.loads(resp.text)
 
@@ -94,46 +189,86 @@ def send_mail(subject: str, html_body: str):
 
 
 def main():
-    macro = []
-    for sym, name, unit in MACRO_SYMBOLS:
+    regime = []
+    for sym, name, unit in REGIME_SYMBOLS:
         p, chg = fetch_price(sym)
         if p is not None:
-            macro.append({"name": name, "unit": unit, "price": p, "change_pct": chg})
+            regime.append({"name": name, "unit": unit, "price": p, "change_pct": chg})
 
-    sections = []
-    for cat, etfs, queries in MEGA_TRENDS:
-        etf_rows = []
-        for s in etfs:
+    pillars_data = []
+    for pillar, proxies, queries in PILLARS:
+        proxy_rows = []
+        for s in proxies:
             p, chg = fetch_price(s)
             if p is not None:
-                etf_rows.append({"symbol": s, "price": p, "change_pct": chg})
+                proxy_rows.append({"symbol": s, "price": p, "change_pct": chg})
         headlines = []
         for q in queries:
             headlines.extend(fetch_headlines(q, limit=2))
-        sections.append({"category": cat, "etfs": etf_rows, "headlines": headlines[:4]})
-
-    report = generate_report_json({"macro": macro, "sections": sections})
-    kst = timezone(timedelta(hours=9))
-    today = datetime.now(kst).strftime("%m/%d")
-    subject = f"[탑다운 심층 보고서 {today}] {report.get('title', '5대 메가트렌드')}"
-
-    cards = []
-    for t in report.get("trends", []):
-        cards.append(
-            f"<h3>{t.get('category','')}</h3>"
-            f"<p><b>진단:</b> {t.get('core_diagnosis','')}</p>"
-            f"<p><b>자본 흐름:</b> {t.get('capital_flow','')}</p>"
-            f"<p><b>밸류체인:</b> {t.get('value_chain','')}</p>"
-            f"<p><b>리스크:</b> {t.get('risk_check','')}</p>"
+        pillars_data.append(
+            {
+                "pillar": pillar,
+                "proxies": proxy_rows,
+                "headlines": list(dict.fromkeys(headlines))[:6],
+            }
         )
-    html = (
-        f"<h2>{report.get('title','')}</h2>"
-        f"<p><b>총평:</b> {report.get('executive_summary','')}</p>"
-        + "".join(cards)
-        + f"<hr><p><b>교차점:</b> {report.get('intersections','')}</p>"
-        + f"<p><b>경계 리스크:</b> {report.get('overall_risks','')}</p>"
+
+    prev_snapshot = load_previous_snapshot()
+    report = generate_report_json(
+        {
+            "regime": regime,
+            "pillars": pillars_data,
+            "previous_snapshot": prev_snapshot,
+        }
     )
+
+    kst = timezone(timedelta(hours=9))
+    today = datetime.now(kst).strftime("%Y-%m-%d")
+    subject = f"[글로벌 자본·수요 레이더 {today}] {report.get('headline_thesis', '메가트렌드 브리프')[:60]}"
+
+    reg = report.get("regime_assessment", {})
+    inflection_html = []
+    for item in report.get("demand_inflections", []):
+        inflection_html.append(
+            f"<div style='margin-bottom:14px;padding:10px;border-left:3px solid #2b6cb0;'>"
+            f"<b>{item.get('pillar','')}</b> "
+            f"<span>[{item.get('divergence_signal','')}]</span><br>"
+            f"<b>급증 수요:</b> {item.get('surge_demand','')}<br>"
+            f"<b>다음 병목:</b> {item.get('next_bottleneck','')}<br>"
+            f"<b>1~3개월:</b> {item.get('horizon_1_3m','')} | <b>6~18개월:</b> {item.get('horizon_6_18m','')}<br>"
+            f"<b>무효화 조건:</b> {item.get('invalidation_trigger','')}"
+            f"</div>"
+        )
+
+    inter_html = []
+    for x in report.get("top_intersections", []):
+        inter_html.append(
+            f"<li><b>{x.get('pair','')}</b> (확신도 {x.get('conviction_1_to_10','')}/10): "
+            f"{x.get('why_capital_moves','')} "
+            f"<i>[촉매: {x.get('catalyst','')} / 킬스위치: {x.get('kill_switch','')}]</i></li>"
+        )
+
+    delta = report.get("delta_vs_yesterday", {})
+    html = (
+        f"<h2>{report.get('headline_thesis','')}</h2>"
+        f"<p><b>레짐 판단:</b> {reg.get('stance','')}<br>"
+        f"<b>순풍:</b> {', '.join(reg.get('winners', []))} | "
+        f"<b>역풍:</b> {', '.join(reg.get('headwinds', []))}</p>"
+        f"<h3>핵심 교차점 (자본 유입 우선순위)</h3><ul>{''.join(inter_html)}</ul>"
+        f"<h3>축별 수요 변곡 &amp; 병목 전이</h3>{''.join(inflection_html)}"
+        f"<hr><p><b>전일 대비 신규 신호:</b> {', '.join(delta.get('new_signals', []))}<br>"
+        f"<b>약화 신호:</b> {', '.join(delta.get('fading_signals', []))}</p>"
+        f"<p><b>반증·리스크 시나리오:</b> {report.get('contrarian_bear_case','')}</p>"
+    )
+
     send_mail(subject, html)
+    save_snapshot(
+        {
+            "date": today,
+            "headline_thesis": report.get("headline_thesis", ""),
+            "top_intersections": report.get("top_intersections", []),
+        }
+    )
     print("발송 완료")
 
 
