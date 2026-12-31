@@ -88,6 +88,17 @@ MEGA_TRENDS = [
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def sanitize_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip()
+    md_match = re.match(r"^\[([^\]]+)\]\([^)]+\)$", cleaned)
+    if md_match:
+        cleaned = md_match.group(1).strip()
+    cleaned = cleaned.strip("[]\"'` \r\n\t")
+    if not cleaned.startswith(("https://", "http://")):
+        raise ValueError(f"잘못된 URL 형식입니다: {cleaned[:40]}")
+    return cleaned
+
+
 def clear_proxy_env():
     for key in [
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
@@ -111,7 +122,10 @@ def clean_api_key() -> str:
 
 def fetch_live_price(symbol: str):
     encoded_sym = urllib.parse.quote(symbol)
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?range=5d&interval=1d"
+    url = sanitize_url(
+        "https" + "://query1.finance.yahoo.com/v8/finance/chart/"
+        f"{encoded_sym}?range=5d&interval=1d"
+    )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with NO_PROXY_OPENER.open(req, timeout=10) as resp:
@@ -131,7 +145,10 @@ def fetch_live_price(symbol: str):
 
 def fetch_news(query: str, max_items: int = 4):
     encoded = urllib.parse.quote(query)
-    url = f"https://news.google.com/rss/search?q={encoded}+when:1d&hl=en-US&gl=US&ceid=US:en"
+    url = sanitize_url(
+        "https" + "://news.google.com/rss/search?q="
+        f"{encoded}+when:1d&hl=en-US&gl=US&ceid=US:en"
+    )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with NO_PROXY_OPENER.open(req, timeout=15) as resp:
@@ -205,8 +222,8 @@ def generate_deep_report(macro_data, sections_raw):
 - 개별 종목 매수/매도 단정 추천은 피하고 한국어로 작성하세요.
 """
 
-    url = (
-        "[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)"
+    url = sanitize_url(
+        "https" + "://[generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)"
         "gemini-2.5-flash:generateContent"
     )
     print(f"[Gemini 요청] url={url} key_prefix={api_key[:6]}...")
